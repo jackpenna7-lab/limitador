@@ -137,6 +137,8 @@ impl Limit {
         let mut map = BTreeMap::new();
         for variable in &self.variables {
             let name = variable.source().into();
+            // a whole limit is immediately skipped if one of its variables can't be resolved,
+            // not waiting for other limit expressions to evaluate
             match variable.eval(ctx)? {
                 None => return Ok(None),
                 Some(value) => {

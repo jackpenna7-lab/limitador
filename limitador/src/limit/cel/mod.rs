@@ -7,6 +7,9 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LazyLock};
+use validate::{resolves_to_boolean, unknown_function};
+
+mod validate;
 
 static CEL_ENV: LazyLock<Arc<cel::Env>> = LazyLock::new(|| {
     let mut env = cel::Env::stdlib();
@@ -55,10 +58,13 @@ pub(super) mod errors {
     }
 
     impl ParseError {
-        pub fn from(source: cel::ParseErrors, input: String) -> Self {
+        pub fn from(
+            source: impl Into<Box<dyn Error + 'static + Send + Sync>>,
+            input: String,
+        ) -> Self {
             Self {
                 input,
-                source: Box::new(source),
+                source: source.into(),
             }
         }
     }
@@ -177,7 +183,13 @@ impl Expression {
         let source = source.to_string();
         let parser = CEL_ENV.parser();
         match parser.parse(&source) {
-            Ok(expression) => Ok(Self { source, expression }),
+            Ok(expression) => match unknown_function(&expression) {
+                Some(name) => Err(ParseError::from(
+                    format!("unknown function `{name}`"),
+                    source,
+                )),
+                None => Ok(Self { source, expression }),
+            },
             Err(err) => Err(ParseError::from(err, source)),
         }
     }
@@ -316,16 +328,28 @@ pub struct Predicate {
 
 impl Predicate {
     pub fn parse<T: ToString>(source: T) -> Result<Self, ParseError> {
-        Expression::parse(source).map(|e| Self {
-            variables: e
+        let source = source.to_string();
+        let expression = Expression::parse(source.as_str())?;
+        if !resolves_to_boolean(&expression.expression) {
+            return Err(ParseError::from(
+                "a condition must evaluate to a bool",
+                source,
+            ));
+        }
+        Ok(Self {
+            variables: expression
                 .expression
                 .references()
                 .variables()
                 .into_iter()
                 .map(String::from)
                 .collect(),
-            expression: e,
+            expression,
         })
+    }
+
+    pub fn variables(&self) -> Vec<String> {
+        self.variables.iter().cloned().collect()
     }
 
     pub fn test(&self, ctx: &Context) -> Result<bool, EvaluationError> {
@@ -528,7 +552,7 @@ mod tests {
 
     #[test]
     fn unexpected_value_predicate() {
-        let pred = Predicate::parse("42").expect("failed to parse");
+        let pred = Predicate::parse("[42][0]").expect("failed to parse");
         assert_eq!(
             pred.test(&ctx()).map_err(|e| format!("{e}")),
             Err("unexpected value of type integer: `42`".to_string())
